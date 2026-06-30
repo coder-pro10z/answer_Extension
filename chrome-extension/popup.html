@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Interview Generator</title>
+  <link rel="stylesheet" href="styles.css">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+</head>
+<body>
+  <div class="app">
+
+    <!-- ============ HEADER ============ -->
+    <header class="header">
+      <div class="header-left">
+        <div class="logo">
+          <span class="logo-icon">🤖</span>
+          <span class="logo-text">Interview Generator</span>
+        </div>
+        <span class="version-badge">v1.0</span>
+      </div>
+      <div class="header-right">
+        <div class="search-box" id="searchContainer">
+          <input type="text" id="searchInput" class="search-input" placeholder="Search question_id..." />
+          <div class="search-results" id="searchResults"></div>
+        </div>
+        <button class="icon-btn" id="settingsBtn" title="Settings">⚙️</button>
+      </div>
+    </header>
+
+    <!-- ============ RESUME BANNER ============ -->
+    <div class="resume-banner" id="resumeBanner" style="display: none;">
+      <div class="resume-content">
+        <span class="resume-icon">🔄</span>
+        <div class="resume-text">
+          <strong>Resume Session</strong>
+          <span id="resumeDetails">Slide 1, Question 0</span>
+        </div>
+      </div>
+      <button class="btn btn-sm btn-primary" id="resumeBtn">Resume</button>
+      <button class="btn btn-sm btn-ghost" id="resetBtn">Start Over</button>
+    </div>
+
+    <!-- ============ MAIN TABS ============ -->
+    <nav class="tabs">
+      <button class="tab active" data-tab="dashboard">Dashboard</button>
+      <button class="tab" data-tab="missing">Missing</button>
+      <button class="tab" data-tab="logs">Logs</button>
+      <button class="tab" data-tab="settings">Settings</button>
+    </nav>
+
+    <!-- ============ DASHBOARD TAB ============ -->
+    <div class="tab-content active" id="tab-dashboard">
+
+      <!-- Progress Card -->
+      <div class="card progress-card">
+        <div class="card-header">
+          <h3>Current Progress</h3>
+          <div class="autopilot-indicator" id="autopilotIndicator" style="display: none;">
+            <span class="pulse-dot"></span>
+            <span>AutoPilot</span>
+          </div>
+        </div>
+        <div class="progress-info">
+          <div class="slide-info">
+            <span class="label">Slide</span>
+            <span class="value" id="currentSlide">—</span>
+          </div>
+          <div class="question-info">
+            <span class="label">Question</span>
+            <span class="value">
+              <span id="currentQuestion">0</span> / <span id="slideTotal">0</span>
+            </span>
+          </div>
+        </div>
+        <div class="progress-bar-container">
+          <div class="progress-bar" id="slideProgressBar" style="width: 0%"></div>
+        </div>
+        <div class="progress-sub">
+          Slide <span id="slideIndex">0</span> of <span id="totalSlides">0</span>
+        </div>
+      </div>
+
+      <!-- Stats Grid -->
+      <div class="stats-grid">
+        <div class="stat-card">
+          <div class="stat-value" id="totalAnswers">0</div>
+          <div class="stat-label">Answers</div>
+          <div class="stat-sub"><span id="totalPercentage">0</span>% of <span id="totalQuestions">0</span></div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-value" id="totalDuplicates">0</div>
+          <div class="stat-label">Duplicates</div>
+          <div class="stat-sub">Skipped</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-value" id="totalMissing">0</div>
+          <div class="stat-label">Missing</div>
+          <div class="stat-sub">Remaining</div>
+        </div>
+      </div>
+
+      <!-- Overall Progress -->
+      <div class="card">
+        <div class="card-header">
+          <h3>Overall Progress</h3>
+          <span class="badge" id="overallBadge">0%</span>
+        </div>
+        <div class="progress-bar-container progress-bar-lg">
+          <div class="progress-bar progress-bar-gradient" id="overallProgressBar" style="width: 0%"></div>
+        </div>
+      </div>
+
+      <!-- AutoPilot Status -->
+      <div class="card autopilot-status" id="autopilotStatusCard" style="display: none;">
+        <div class="card-header">
+          <h3>🚀 AutoPilot Status</h3>
+          <button class="btn btn-sm btn-danger" id="emergencyStopBtn">⛔ Stop</button>
+        </div>
+        <div class="autopilot-message" id="autopilotMessage">Idle</div>
+        <div class="speed-control">
+          <label>Delay: <span id="delayValue">5</span>s</label>
+          <input type="range" id="delaySlider" min="1" max="15" value="5" class="slider" />
+        </div>
+      </div>
+
+      <!-- Action Buttons -->
+      <div class="actions">
+        <button class="btn btn-primary btn-lg" id="generatePromptBtn">
+          <span class="btn-icon">✨</span> Generate Prompt
+        </button>
+        <button class="btn btn-accent btn-lg" id="startAutoPilotBtn">
+          <span class="btn-icon">🚀</span> Start AutoPilot
+        </button>
+      </div>
+
+      <div class="actions-row">
+        <button class="btn btn-secondary" id="extractBtn">
+          <span class="btn-icon">📋</span> Extract & Merge
+        </button>
+        <button class="btn btn-secondary" id="downloadBtn">
+          <span class="btn-icon">💾</span> Download JSON
+        </button>
+        <button class="btn btn-secondary" id="backupBtn">
+          <span class="btn-icon">🔒</span> Backup
+        </button>
+      </div>
+
+      <div class="actions-row">
+        <button class="btn btn-ghost" id="mergeFileBtn">
+          <span class="btn-icon">🔗</span> Merge File
+        </button>
+        <button class="btn btn-ghost" id="validateBtn">
+          <span class="btn-icon">✅</span> Validate All
+        </button>
+        <button class="btn btn-ghost" id="downloadLogsBtn">
+          <span class="btn-icon">📄</span> Export Logs
+        </button>
+      </div>
+
+      <!-- Batch Size Control -->
+      <div class="card batch-control">
+        <div class="card-header">
+          <h3>Batch Size</h3>
+          <span class="badge" id="batchBadge">1</span>
+        </div>
+        <div class="batch-buttons">
+          <button class="batch-btn active" data-batch="1">1</button>
+          <button class="batch-btn" data-batch="2">2</button>
+          <button class="batch-btn" data-batch="3">3</button>
+          <button class="batch-btn" data-batch="5">5</button>
+        </div>
+      </div>
+
+      <!-- Slide Navigator -->
+      <div class="card">
+        <div class="card-header">
+          <h3>Slide Navigator</h3>
+          <button class="btn btn-sm btn-ghost" id="toggleSlideList">▼</button>
+        </div>
+        <div class="jump-control" style="display: flex; gap: 8px; margin-bottom: 10px; align-items: center; flex-wrap: wrap;">
+          <span style="font-size: 12px; color: var(--text-secondary);">Jump to Q:</span>
+          <input type="number" id="jumpQuestionInput" min="1" class="number-input" style="width: 60px;" placeholder="1" />
+          <button class="btn btn-sm btn-primary" id="jumpQuestionBtn">Go</button>
+          <span id="jumpQuestionIdDisplay" style="font-size: 11px; color: var(--accent-primary); font-family: monospace; margin-left: auto;"></span>
+        </div>
+        <div class="slide-list" id="slideList" style="display: none;"></div>
+      </div>
+    </div>
+
+    <!-- ============ MISSING TAB ============ -->
+    <div class="tab-content" id="tab-missing">
+      <div class="card">
+        <div class="card-header">
+          <h3>Missing Questions</h3>
+          <button class="btn btn-sm btn-primary" id="refreshMissingBtn">Refresh</button>
+        </div>
+        <div class="missing-summary" id="missingSummary"></div>
+        <div class="missing-list" id="missingList"></div>
+      </div>
+    </div>
+
+    <!-- ============ LOGS TAB ============ -->
+    <div class="tab-content" id="tab-logs">
+      <div class="card">
+        <div class="card-header">
+          <h3>Activity Log</h3>
+          <div class="log-filters">
+            <select id="logFilter" class="select-input">
+              <option value="">All</option>
+              <option value="SUCCESS">Success</option>
+              <option value="SKIPPED">Skipped</option>
+              <option value="FAILED">Failed</option>
+            </select>
+            <button class="btn btn-sm btn-ghost" id="clearLogsBtn">Clear</button>
+          </div>
+        </div>
+        <div class="log-list" id="logList"></div>
+      </div>
+    </div>
+
+    <!-- ============ SETTINGS TAB ============ -->
+    <div class="tab-content" id="tab-settings">
+      <div class="card">
+        <h3>AutoPilot Configuration</h3>
+        <div class="setting-row">
+          <label>Delay Between Questions</label>
+          <div class="setting-control">
+            <input type="range" id="settingsDelay" min="1" max="15" value="5" class="slider" />
+            <span id="settingsDelayValue">5s</span>
+          </div>
+        </div>
+        <div class="setting-row">
+          <label>Max Retries on Failure</label>
+          <div class="setting-control">
+            <input type="number" id="settingsRetries" min="1" max="10" value="3" class="number-input" />
+          </div>
+        </div>
+        <div class="setting-row">
+          <label>Response Timeout (seconds)</label>
+          <div class="setting-control">
+            <input type="number" id="settingsTimeout" min="30" max="300" value="120" class="number-input" />
+          </div>
+        </div>
+        <button class="btn btn-primary" id="saveSettingsBtn">Save Settings</button>
+      </div>
+
+      <div class="card">
+        <h3>Import / Export</h3>
+        <div class="setting-row">
+          <label>Import existing GPTResponsesSlides.json</label>
+          <input type="file" id="importFileInput" accept=".json" class="file-input" />
+        </div>
+        <button class="btn btn-secondary" id="importBtn">Import Master Data</button>
+      </div>
+
+      <div class="card danger-zone">
+        <h3>⚠️ Danger Zone</h3>
+        <button class="btn btn-danger" id="clearMasterBtn">Clear All Answers</button>
+        <button class="btn btn-danger" id="resetStateBtn">Reset Progress</button>
+      </div>
+    </div>
+
+    <!-- ============ NOTIFICATION ============ -->
+    <div class="notification" id="notification" style="display: none;">
+      <span id="notificationText"></span>
+      <button class="notification-close" id="notificationClose">×</button>
+    </div>
+
+    <!-- Hidden file input for merge -->
+    <input type="file" id="mergeFileInput" accept=".json" style="display: none;" />
+
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,57 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Answer Schema",
+  "type": "object",
+  "properties": {
+    "answer": {
+      "type": "object",
+      "properties": {
+        "question_id": { "type": "string" },
+        "definition": { "type": "string" },
+        "technical_explanation": { "type": "string" },
+        "real_project_example": { "type": "string" },
+        "architecture_note": {
+          "type": "object",
+          "properties": {
+            "description": { "type": "string" },
+            "mermaid_graph": { "type": "string" }
+          }
+        },
+        "troubleshooting": {
+          "type": "object",
+          "properties": {
+            "description": { "type": "string" },
+            "table": { "type": "string" }
+          }
+        },
+        "differentiator": {
+          "type": "object",
+          "properties": {
+            "description": { "type": "string" },
+            "comparison_table": { "type": "string" }
+          }
+        },
+        "best_practice": { "type": "string" },
+        "interview_answer": { "type": "string" },
+        "follow_up_questions": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "validation_metadata": {
+          "type": "object",
+          "properties": {
+            "has_mermaid": { "type": "boolean" },
+            "mermaid_syntax_valid": { "type": "boolean" },
+            "has_table": { "type": "boolean" },
+            "has_valid_table": { "type": "boolean" },
+            "is_complete": { "type": "boolean" },
+            "missing_fields": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

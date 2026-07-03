@@ -30,9 +30,16 @@ let state = {
   batchSize: 1
 };
 
-// Master answers
+// Master answers (legacy — kept for compatibility)
 let masterData = { version: '1.0', generated_at: '', total_answers: 0, answers: [] };
 let existingIds = new Set();
+
+// Stage 1 — Raw capture (all parsed answers, unvalidated, may have duplicates)
+let rawAnswers = [];
+
+// Stage 2 — Consolidated (deduplicated + validated, single source of truth for UI)
+let consolidatedAnswers = { version: '1.0', generated_at: '', total_answers: 0, valid_count: 0, invalid_count: 0, answers: [] };
+let consolidatedIds = new Set(); // question_ids present in consolidatedAnswers
 
 // Logs
 let logs = [];
@@ -59,7 +66,8 @@ async function initialize() {
   try {
     // Load from chrome.storage.local first (persisted data)
     const stored = await chrome.storage.local.get([
-      'state', 'masterAnswers', 'logs', 'backupCounter', 'autoPilotConfig'
+      'state', 'masterAnswers', 'logs', 'backupCounter', 'autoPilotConfig',
+      'rawAnswers', 'consolidatedAnswers'
     ]);
 
     if (stored.state) {
@@ -77,16 +85,23 @@ async function initialize() {
     if (stored.autoPilotConfig) {
       autoPilotConfig = { ...autoPilotConfig, ...stored.autoPilotConfig };
     }
+    if (stored.rawAnswers) {
+      rawAnswers = stored.rawAnswers;
+    }
+    if (stored.consolidatedAnswers) {
+      consolidatedAnswers = stored.consolidatedAnswers;
+    }
 
-    // Build existing IDs set from master data
+    // Build existing IDs sets
     rebuildExistingIds();
+    rebuildConsolidatedIds();
 
     // Load bundled project files
     await loadProjectFiles();
 
     console.log('[InterviewGenerator] Initialized successfully');
     console.log(`[InterviewGenerator] ${questionsData.questions.length} questions across ${slideOrder.length} slides`);
-    console.log(`[InterviewGenerator] ${masterData.answers.length} answers already generated`);
+    console.log(`[InterviewGenerator] ${consolidatedAnswers.answers.length} consolidated answers | ${rawAnswers.length} raw answers`);
     console.log(`[InterviewGenerator] Current: ${state.currentSlide}, Q${state.currentQuestionIndex}`);
 
   } catch (error) {
@@ -126,9 +141,73 @@ async function loadProjectFiles() {
       return numA - numB;
     });
 
+    // Seed consolidatedAnswers from the bundled file if storage is empty
+    await seedConsolidatedFromFile();
+
   } catch (error) {
     console.error('[InterviewGenerator] Failed to load project files:', error);
     throw error;
+  }
+}
+
+/**
+ * Seed consolidatedAnswers from storage/consolidated_answers.json if
+ * chrome.storage has no consolidated data yet (first load or after clear).
+ */
+async function seedConsolidatedFromFile() {
+  try {
+    const resp = await fetch(chrome.runtime.getURL('storage/consolidated_answers.json'));
+    if (!resp.ok) return; // File not found — no problem
+
+    const fileData = await resp.json();
+    const answers = fileData.answers || fileData.data || [];
+
+    if (!Array.isArray(answers) || answers.length === 0) return;
+
+    if (consolidatedAnswers && consolidatedAnswers.answers && consolidatedAnswers.answers.length >= answers.length) {
+      // Already populated from chrome.storage and is up to date — skip seeding
+      console.log(`[InterviewGenerator] Consolidated already loaded from storage: ${consolidatedAnswers.answers.length} answers`);
+      return;
+    }
+
+    consolidatedAnswers = {
+      version: fileData.version || '1.0',
+      generated_at: fileData.last_updated || fileData.generated_at || new Date().toISOString(),
+      total_answers: answers.length,
+      valid_count: answers.length,
+      invalid_count: 0,
+      answers: answers
+    };
+
+    // Also seed and clean rawAnswers from the same file if empty or bloated with duplicates
+    if (rawAnswers.length < answers.length || rawAnswers.length > answers.length * 1.5) {
+      rawAnswers = answers.map(a => ({
+        ...a,
+        _captured_at: a._captured_at || fileData.last_updated || new Date().toISOString(),
+        _source_slide: a._source_slide || 'SEEDED_FROM_FILE'
+      }));
+      await chrome.storage.local.set({ rawAnswers });
+    }
+
+    // Keep legacy masterData in sync for compatibility
+    if (masterData.answers.length < answers.length) {
+      masterData = {
+        version: fileData.version || '1.0',
+        generated_at: fileData.last_updated || fileData.generated_at || new Date().toISOString(),
+        total_answers: answers.length,
+        answers: answers
+      };
+      await chrome.storage.local.set({ masterAnswers: masterData });
+      rebuildExistingIds();
+    }
+
+    await chrome.storage.local.set({ consolidatedAnswers });
+    rebuildConsolidatedIds();
+
+    console.log(`[InterviewGenerator] Seeded consolidatedAnswers from file: ${answers.length} answers, ${consolidatedIds.size} unique IDs`);
+  } catch (err) {
+    // Not a fatal error — the file may not exist or may be malformed
+    console.warn('[InterviewGenerator] Could not seed from consolidated_answers.json:', err.message);
   }
 }
 
@@ -140,6 +219,18 @@ function rebuildExistingIds() {
   if (masterData && masterData.answers) {
     masterData.answers.forEach(a => {
       if (a.question_id) existingIds.add(a.question_id);
+    });
+  }
+}
+
+/**
+ * Rebuild consolidatedIds from consolidatedAnswers (Stage 2 source of truth)
+ */
+function rebuildConsolidatedIds() {
+  consolidatedIds = new Set();
+  if (consolidatedAnswers && consolidatedAnswers.answers) {
+    consolidatedAnswers.answers.forEach(a => {
+      if (a.question_id) consolidatedIds.add(a.question_id);
     });
   }
 }
@@ -192,15 +283,17 @@ async function advanceToNextQuestion() {
 function getProgress() {
   const currentSlideQuestions = slideMap.get(state.currentSlide) || [];
   const totalQuestions = questionsData ? questionsData.questions.length : 0;
+  const consolidatedCount = consolidatedAnswers.answers.length;
 
   return {
     currentSlide: state.currentSlide,
     currentQuestionIndex: state.currentQuestionIndex,
     currentSlideTotal: currentSlideQuestions.length,
     currentSlideCompleted: Math.min(state.currentQuestionIndex, currentSlideQuestions.length),
-    totalGenerated: masterData.answers.length,
+    totalGenerated: consolidatedCount,          // Stage 2 is the source of truth for UI
+    rawCaptured: rawAnswers.length,             // Stage 1 raw pool size
     totalQuestions: totalQuestions,
-    percentage: totalQuestions > 0 ? Math.round((masterData.answers.length / totalQuestions) * 100) : 0,
+    percentage: totalQuestions > 0 ? Math.round((consolidatedCount / totalQuestions) * 100) : 0,
     duplicatesSkipped: state.duplicatesSkipped,
     isRunning: state.isRunning,
     slideCount: slideOrder.length,
@@ -322,13 +415,6 @@ function validateResponse(parsedData) {
       if (!allQuestionIds.has(answer.question_id)) {
         answerWarnings.push(`Answer ${index}: question_id "${answer.question_id}" not found in questions.json`);
       }
-      // Check duplicate
-      if (existingIds.has(answer.question_id)) {
-        answerWarnings.push(`Answer ${index}: question_id "${answer.question_id}" already exists in master (duplicate)`);
-        invalidAnswers.push({ answer, reason: 'duplicate' });
-        warnings.push(...answerWarnings);
-        return; // Skip this answer
-      }
     }
 
     // Check required string fields
@@ -427,18 +513,98 @@ function parseResponse(rawText) {
       return { success: false, data: null, error: 'Could not find JSON with "answers" array in response', rawText };
     }
 
-    // Clean trailing commas
-    const cleaned = jsonStr
+    // Clean trailing commas and sanitize control characters
+    let cleaned = jsonStr
       .replace(/,\s*]/g, ']')
       .replace(/,\s*}/g, '}');
 
-    const parsed = JSON.parse(cleaned);
+    // Remove non-breaking spaces and zero-width chars
+    cleaned = cleaned.replace(/\u00A0/g, ' ').replace(/[\u200B-\u200D\uFEFF]/g, '');
 
-    if (!parsed.answers || !Array.isArray(parsed.answers)) {
-      return { success: false, data: null, error: 'Parsed JSON does not contain an "answers" array', rawText };
+    // Helper to check if a quote at idx is truly ending a string or key
+    function isRealQuoteEnd(str, idx) {
+      let j = idx + 1;
+      while (j < str.length && (str[j] === ' ' || str[j] === '\t' || str[j] === '\n' || str[j] === '\r')) j++;
+      if (j >= str.length) return true;
+      const c = str[j];
+      if (c === '}' || c === ']') return true;
+      if (c === ':' || c === ',') {
+        let k = j + 1;
+        while (k < str.length && (str[k] === ' ' || str[k] === '\t' || str[k] === '\n' || str[k] === '\r')) k++;
+        if (k >= str.length) return true;
+        const c2 = str[k];
+        if (c2 === '"' || c2 === '{' || c2 === '[' || (c2 >= '0' && c2 <= '9') || c2 === '-' || c2 === 't' || c2 === 'f' || c2 === 'n') {
+          return true;
+        }
+        return false;
+      }
+      return false;
     }
 
-    return { success: true, data: parsed, error: null, rawText };
+    // State machine to escape unescaped quotes, newlines, and tabs inside JSON strings
+    let sanitized = '';
+    let inString = false;
+    let escapeNext = false;
+    for (let i = 0; i < cleaned.length; i++) {
+      const ch = cleaned[i];
+      if (escapeNext) { sanitized += ch; escapeNext = false; continue; }
+      if (ch === '\\' && inString) { escapeNext = true; sanitized += ch; continue; }
+      if (ch === '"') {
+        if (inString) {
+          if (!isRealQuoteEnd(cleaned, i)) {
+            // Unescaped quote inside string! Escape it!
+            sanitized += '\\"';
+            continue;
+          }
+        }
+        inString = !inString;
+        sanitized += ch;
+        continue;
+      }
+      if (inString) {
+        if (ch === '\n') { sanitized += '\\n'; continue; }
+        if (ch === '\r') { sanitized += '\\r'; continue; }
+        if (ch === '\t') { sanitized += '\\t'; continue; }
+      }
+      sanitized += ch;
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(sanitized);
+    } catch (parseErr) {
+      const match = parseErr.message.match(/position\s+(\d+)/i);
+      let snippet = '';
+      if (match && match[1]) {
+        const pos = parseInt(match[1], 10);
+        const start = Math.max(0, pos - 40);
+        const end = Math.min(sanitized.length, pos + 40);
+        snippet = ` [Around text: "${sanitized.substring(start, pos)} ---> ERROR <--- ${sanitized.substring(pos, end)}"]`;
+      }
+      return { success: false, data: null, error: `JSON parse error: ${parseErr.message}${snippet}`, rawText };
+    }
+
+    let answersArray = null;
+    if (Array.isArray(parsed)) {
+      answersArray = parsed;
+    } else if (parsed && typeof parsed === 'object') {
+      answersArray = parsed.answers || parsed.Answers || parsed.answer || parsed.data || parsed.questions || parsed.results || parsed.items || null;
+      if (!answersArray) {
+        for (const key of Object.keys(parsed)) {
+          if (Array.isArray(parsed[key]) && parsed[key].length > 0 && typeof parsed[key][0] === 'object' && parsed[key][0].question_id) {
+            answersArray = parsed[key];
+            break;
+          }
+        }
+      }
+    }
+
+    if (!answersArray || !Array.isArray(answersArray)) {
+      return { success: false, data: null, error: 'Parsed JSON does not contain an array of answers (with question_id)', rawText };
+    }
+
+    const normalizedData = { answers: answersArray };
+    return { success: true, data: normalizedData, error: null, rawText };
 
   } catch (error) {
     return { success: false, data: null, error: `JSON parse error: ${error.message}`, rawText };
@@ -446,59 +612,53 @@ function parseResponse(rawText) {
 }
 
 /**
- * Extract the outermost JSON object containing "answers" using brace-depth counting
+ * Extract the outermost JSON object or array containing "question_id" / "answers"
  */
 function extractJsonWithAnswers(text) {
-  // Find all potential starting positions of JSON objects containing "answers"
-  const answersIdx = text.indexOf('"answers"');
-  if (answersIdx === -1) return null;
+  if (!text) return null;
+  const norm = text.replace(/[“”]/g, '"');
 
-  // Walk backwards from "answers" to find the opening brace
-  let startIdx = -1;
-  for (let i = answersIdx - 1; i >= 0; i--) {
-    if (text[i] === '{') {
-      startIdx = i;
-      break;
-    }
-  }
+  if (!norm.includes('"question_id"') && !/["']answers?["']/i.test(norm)) return null;
 
-  if (startIdx === -1) return null;
-
-  // Walk forward counting braces to find the matching closing brace
+  const candidates = [];
   let depth = 0;
+  let startIdx = -1;
   let inString = false;
   let escape = false;
 
-  for (let i = startIdx; i < text.length; i++) {
-    const char = text[i];
-
-    if (escape) {
-      escape = false;
-      continue;
-    }
-
-    if (char === '\\' && inString) {
-      escape = true;
-      continue;
-    }
-
-    if (char === '"' && !escape) {
-      inString = !inString;
-      continue;
-    }
-
+  for (let i = 0; i < norm.length; i++) {
+    const char = norm[i];
+    if (escape) { escape = false; continue; }
+    if (char === '\\' && inString) { escape = true; continue; }
+    if (char === '"') { inString = !inString; continue; }
     if (inString) continue;
 
-    if (char === '{') depth++;
-    if (char === '}') {
+    if (char === '{' || char === '[') {
+      if (depth === 0) startIdx = i;
+      depth++;
+    } else if (char === '}' || char === ']') {
       depth--;
-      if (depth === 0) {
-        return text.substring(startIdx, i + 1);
+      if (depth === 0 && startIdx !== -1) {
+        const candidate = norm.substring(startIdx, i + 1);
+        if (candidate.includes('"question_id"') || /["']answers?["']/i.test(candidate)) {
+          candidates.push(candidate);
+        }
+        startIdx = -1;
       }
+      if (depth < 0) depth = 0;
     }
   }
 
-  return null; // Unbalanced braces — truncated response
+  if (candidates.length > 0) {
+    return candidates[candidates.length - 1];
+  }
+
+  if (startIdx !== -1) {
+    const partial = norm.substring(startIdx);
+    if (partial.includes('"question_id"') || /["']answers?["']/i.test(partial)) return partial;
+  }
+
+  return null;
 }
 
 // ============================================================================
@@ -562,8 +722,9 @@ function getMissingAnalysis() {
   slideOrder.forEach(slideId => {
     const slideQuestions = slideMap.get(slideId) || [];
     const expectedIds = slideQuestions.map(q => q.question_id);
-    const generatedIds = expectedIds.filter(id => existingIds.has(id));
-    const missingIds = expectedIds.filter(id => !existingIds.has(id));
+    // Use consolidatedIds as source of truth (Stage 2)
+    const generatedIds = expectedIds.filter(id => consolidatedIds.has(id));
+    const missingIds = expectedIds.filter(id => !consolidatedIds.has(id));
 
     perSlide[slideId] = {
       expected: expectedIds.length,
@@ -578,7 +739,8 @@ function getMissingAnalysis() {
 
   return {
     total: questionsData ? questionsData.questions.length : 0,
-    generated: masterData.answers.length,
+    generated: consolidatedAnswers.answers.length, // Stage 2
+    rawCaptured: rawAnswers.length,                // Stage 1
     missing: totalMissing,
     perSlide
   };
@@ -768,6 +930,8 @@ async function runAutoPilotLoop() {
 
       broadcastMessage({ type: 'AUTOPILOT_STATUS', status: `Sending prompt for ${promptResult.questions.join(', ')}...` });
 
+      broadcastMessage({ type: 'PIPELINE_STAGE', stage: 'INJECTING', question: promptResult.questions[0] });
+
       // Send prompt to content script
       const injectResult = await sendToContentScript(autoPilotTabId, {
         type: 'INJECT_PROMPT',
@@ -786,6 +950,7 @@ async function runAutoPilotLoop() {
         continue;
       }
 
+      broadcastMessage({ type: 'PIPELINE_STAGE', stage: 'WAITING', question: promptResult.questions[0] });
       broadcastMessage({ type: 'AUTOPILOT_STATUS', status: 'Waiting for ChatGPT response...' });
 
       // Wait for completion
@@ -806,6 +971,7 @@ async function runAutoPilotLoop() {
         continue;
       }
 
+      broadcastMessage({ type: 'PIPELINE_STAGE', stage: 'EXTRACTING', question: promptResult.questions[0] });
       broadcastMessage({ type: 'AUTOPILOT_STATUS', status: 'Extracting response...' });
 
       // Extract response
@@ -825,6 +991,8 @@ async function runAutoPilotLoop() {
         continue;
       }
 
+      broadcastMessage({ type: 'PIPELINE_STAGE', stage: 'PARSING', question: promptResult.questions[0] });
+
       // Parse response
       const parsed = parseResponse(extractResult.text);
       if (!parsed.success) {
@@ -839,21 +1007,34 @@ async function runAutoPilotLoop() {
         continue;
       }
 
+      // Stage 1 — Append raw answers immediately after successful parse
+      const rawItems = parsed.data.answers.map(a => ({
+        ...a,
+        _captured_at: new Date().toISOString(),
+        _source_slide: state.currentSlide
+      }));
+      rawAnswers.push(...rawItems);
+      await chrome.storage.local.set({ rawAnswers });
+      broadcastMessage({ type: 'PIPELINE_STAGE', stage: 'RAW_SAVED', question: promptResult.questions[0], rawCount: rawAnswers.length });
+
+      broadcastMessage({ type: 'PIPELINE_STAGE', stage: 'VALIDATING', question: promptResult.questions[0] });
+
       // Validate
       const validation = validateResponse(parsed.data);
       if (validation.validAnswers.length === 0) {
-        addLog('VALIDATE', promptResult.questions[0], 'FAILED', { errors: validation.errors });
+        const errorMsg = validation.errors.join('; ') || validation.warnings.join('; ') || 'No valid answers found in response';
+        addLog('VALIDATE', promptResult.questions[0], 'FAILED', { errors: validation.errors, error: errorMsg });
         retries++;
         if (retries >= autoPilotConfig.maxRetries) {
           await stopAutoPilot();
-          broadcastMessage({ type: 'AUTOPILOT_ERROR', error: `Validation failed: ${validation.errors.join('; ')}` });
+          broadcastMessage({ type: 'AUTOPILOT_ERROR', error: `Validation failed: ${errorMsg}` });
           return;
         }
         await sleep(2000);
         continue;
       }
 
-      // Merge valid answers
+      // Merge valid answers into legacy masterData (compatibility)
       const mergeResult = await mergeAnswers(validation.validAnswers);
 
       // Log results
@@ -866,7 +1047,7 @@ async function runAutoPilotLoop() {
 
       // Update state
       await updateState({
-        totalGenerated: masterData.answers.length,
+        totalGenerated: rawAnswers.length,
         duplicatesSkipped: state.duplicatesSkipped + mergeResult.skipped.length
       });
 
@@ -876,11 +1057,24 @@ async function runAutoPilotLoop() {
       // Advance to next question
       await advanceToNextQuestion();
 
+      // Compute next question info for auto-increment
+      const nextSlideQs = slideMap.get(state.currentSlide) || [];
+      const nextQId = nextSlideQs[state.currentQuestionIndex]?.question_id || '';
+
       // Reset retries on success
       retries = 0;
 
-      // Broadcast progress
+      broadcastMessage({ type: 'PIPELINE_STAGE', stage: 'DONE', question: promptResult.questions[0] });
+
+      // Broadcast progress and auto-increment signal
       broadcastMessage({ type: 'AUTOPILOT_PROGRESS', progress: getProgress(), mergeResult });
+      broadcastMessage({
+        type: 'QUESTION_PROCESSED',
+        newSlide: state.currentSlide,
+        newIndex: state.currentQuestionIndex,
+        nextQuestionId: nextQId,
+        rawCount: rawAnswers.length
+      });
 
       // Delay before next question
       await sleep(autoPilotConfig.delayBetweenQuestions);
@@ -940,11 +1134,13 @@ async function handleMessage(message, sender) {
       return { success: true };
 
     case 'GET_RESUME_POINT': {
+      // Resume from first question NOT in consolidatedAnswers (Stage 2 source of truth)
       for (const slideId of slideOrder) {
         const questions = slideMap.get(slideId) || [];
-        const missingIndex = questions.findIndex(q => !existingIds.has(q.question_id));
+        const missingIndex = questions.findIndex(q => !consolidatedIds.has(q.question_id));
         if (missingIndex !== -1) {
-          return { slideId, questionIndex: missingIndex };
+          const nextQId = questions[missingIndex]?.question_id || '';
+          return { slideId, questionIndex: missingIndex, nextQuestionId: nextQId };
         }
       }
       return { slideId: null };
@@ -977,10 +1173,20 @@ async function handleMessage(message, sender) {
         return { success: false, step: 'parse', error: parsed.error };
       }
 
+      // Stage 1 — Append raw answers immediately after successful parse
+      const rawItems = parsed.data.answers.map(a => ({
+        ...a,
+        _captured_at: new Date().toISOString(),
+        _source_slide: state.currentSlide
+      }));
+      rawAnswers.push(...rawItems);
+      await chrome.storage.local.set({ rawAnswers });
+
       const validation = validateResponse(parsed.data);
       if (validation.validAnswers.length === 0) {
-        addLog('VALIDATE', 'BATCH', 'FAILED', { errors: validation.errors });
-        return { success: false, step: 'validate', errors: validation.errors, warnings: validation.warnings };
+        const errorMsg = validation.errors.join('; ') || validation.warnings.join('; ') || 'No valid answers found in response';
+        addLog('VALIDATE', 'BATCH', 'FAILED', { errors: validation.errors, error: errorMsg });
+        return { success: false, step: 'validate', error: errorMsg, errors: validation.errors, warnings: validation.warnings };
       }
 
       const mergeResult = await mergeAnswers(validation.validAnswers);
@@ -989,12 +1195,23 @@ async function handleMessage(message, sender) {
       mergeResult.skipped.forEach(qid => addLog('DUPLICATE', qid, 'SKIPPED', { slide: state.currentSlide }));
 
       await updateState({
-        totalGenerated: masterData.answers.length,
+        totalGenerated: rawAnswers.length,
         duplicatesSkipped: state.duplicatesSkipped + mergeResult.skipped.length
       });
 
       await autoBackup();
       await advanceToNextQuestion();
+
+      const nextSlideQs2 = slideMap.get(state.currentSlide) || [];
+      const nextQId2 = nextSlideQs2[state.currentQuestionIndex]?.question_id || '';
+
+      broadcastMessage({
+        type: 'QUESTION_PROCESSED',
+        newSlide: state.currentSlide,
+        newIndex: state.currentQuestionIndex,
+        nextQuestionId: nextQId2,
+        rawCount: rawAnswers.length
+      });
 
       return {
         success: true,
@@ -1067,13 +1284,180 @@ async function handleMessage(message, sender) {
       }
     }
 
+    // ---- RAW ANSWERS (Stage 1) ----
+    case 'GET_RAW_ANSWERS':
+      return { success: true, data: rawAnswers, count: rawAnswers.length };
+
+    case 'DOWNLOAD_RAW': {
+      const ts = new Date().toISOString().replace(/[:.]/g, '-');
+      return {
+        success: true,
+        data: { version: '1.0', generated_at: new Date().toISOString(), total: rawAnswers.length, answers: rawAnswers },
+        filename: `GPTResponses_${ts}.json`
+      };
+    }
+
+    case 'CLEAR_RAW_ANSWERS':
+      rawAnswers = [];
+      await chrome.storage.local.set({ rawAnswers });
+      addLog('CLEAR', 'RAW', 'SUCCESS', { message: 'Raw answers cleared' });
+      return { success: true };
+
+    case 'CLEAN_RAW_ANSWERS': {
+      const beforeCount = rawAnswers.length;
+      const deduped = new Map();
+      rawAnswers.forEach(a => {
+        if (!a || !a.question_id) return;
+        if (!deduped.has(a.question_id) || JSON.stringify(a).length > JSON.stringify(deduped.get(a.question_id)).length) {
+          deduped.set(a.question_id, a);
+        }
+      });
+      rawAnswers = Array.from(deduped.values());
+      await chrome.storage.local.set({ rawAnswers });
+      addLog('CLEAN', 'RAW', 'SUCCESS', { before: beforeCount, after: rawAnswers.length });
+      return { success: true, before: beforeCount, after: rawAnswers.length };
+    }
+
+    case 'APPEND_RAW_ANSWERS': {
+      const newItems = (message.answers || []).map(a => ({
+        ...a,
+        _captured_at: a._captured_at || new Date().toISOString(),
+        _source_slide: a._source_slide || state.currentSlide
+      }));
+      rawAnswers.push(...newItems);
+      await chrome.storage.local.set({ rawAnswers });
+      return { success: true, count: rawAnswers.length };
+    }
+
+    // ---- CONSOLIDATED ANSWERS (Stage 2) ----
+    case 'CONSOLIDATE_ANSWERS': {
+      try {
+        if (rawAnswers.length === 0) {
+          return { success: false, error: 'No raw answers to consolidate' };
+        }
+        // Deduplicate by question_id — last occurrence wins
+        const deduped = new Map();
+        rawAnswers.forEach(a => {
+          if (a.question_id) deduped.set(a.question_id, a);
+        });
+        const dedupedArray = Array.from(deduped.values());
+        const duplicatesRemoved = rawAnswers.length - dedupedArray.length;
+
+        // Validate the deduplicated set
+        const validation = validateResponse({ answers: dedupedArray });
+
+        consolidatedAnswers = {
+          version: '1.0',
+          generated_at: new Date().toISOString(),
+          total_answers: validation.validAnswers.length,
+          valid_count: validation.validAnswers.length,
+          invalid_count: validation.invalidAnswers.length,
+          answers: validation.validAnswers
+        };
+
+        await chrome.storage.local.set({ consolidatedAnswers });
+        rebuildConsolidatedIds();
+
+        // Clean up rawAnswers pool to match the deduplicated valid set
+        rawAnswers = [...validation.validAnswers];
+        await chrome.storage.local.set({ rawAnswers });
+
+        addLog('CONSOLIDATE', 'ALL', 'SUCCESS', {
+          valid: validation.validAnswers.length,
+          invalid: validation.invalidAnswers.length,
+          duplicatesRemoved
+        });
+
+        broadcastMessage({ type: 'CONSOLIDATED', progress: getProgress() });
+
+        return {
+          success: true,
+          valid: validation.validAnswers.length,
+          invalid: validation.invalidAnswers.length,
+          duplicatesRemoved,
+          total: rawAnswers.length,
+          errors: validation.errors.slice(0, 10)
+        };
+      } catch (e) {
+        return { success: false, error: e.message };
+      }
+    }
+
+    case 'GET_CONSOLIDATED':
+      return { success: true, data: consolidatedAnswers, count: consolidatedAnswers.answers.length };
+
+    case 'DOWNLOAD_CONSOLIDATED': {
+      return {
+        success: true,
+        data: consolidatedAnswers,
+        filename: 'consolidated_answers.json'
+      };
+    }
+
+    case 'IS_CONSOLIDATED': {
+      // Check if a question_id is already in consolidated answers
+      return { consolidated: consolidatedIds.has(message.questionId) };
+    }
+
+    case 'RESEED_FROM_FILE': {
+      // Force-reload from bundled consolidated_answers.json, ignoring existing chrome.storage
+      try {
+        const resp = await fetch(chrome.runtime.getURL('storage/consolidated_answers.json'));
+        if (!resp.ok) return { success: false, error: 'File not found in extension bundle' };
+
+        const fileData = await resp.json();
+        const answers = fileData.answers || fileData.data || [];
+
+        if (!Array.isArray(answers) || answers.length === 0) {
+          return { success: false, error: 'No answers found in file' };
+        }
+
+        consolidatedAnswers = {
+          version: fileData.version || '1.0',
+          generated_at: fileData.last_updated || fileData.generated_at || new Date().toISOString(),
+          total_answers: answers.length,
+          valid_count: answers.length,
+          invalid_count: 0,
+          answers: answers
+        };
+
+        // Re-seed and clean rawAnswers too so it matches the clean consolidated file without bloated duplicates
+        rawAnswers = answers.map(a => ({
+          ...a,
+          _captured_at: a._captured_at || fileData.last_updated || new Date().toISOString(),
+          _source_slide: a._source_slide || 'SEEDED_FROM_FILE'
+        }));
+        await chrome.storage.local.set({ rawAnswers });
+
+        // Re-seed legacy masterData too
+        masterData = {
+          version: fileData.version || '1.0',
+          generated_at: fileData.last_updated || fileData.generated_at || new Date().toISOString(),
+          total_answers: answers.length,
+          answers: answers
+        };
+        await chrome.storage.local.set({ masterAnswers: masterData });
+        rebuildExistingIds();
+
+        await chrome.storage.local.set({ consolidatedAnswers });
+        rebuildConsolidatedIds();
+
+        addLog('SEED', 'FILE', 'SUCCESS', { count: answers.length });
+        broadcastMessage({ type: 'CONSOLIDATED', progress: getProgress() });
+
+        return { success: true, count: answers.length };
+      } catch (e) {
+        return { success: false, error: e.message };
+      }
+    }
+
     // ---- SLIDES ----
     case 'GET_SLIDES':
       return {
         slides: slideOrder.map(id => ({
           id,
           questionCount: (slideMap.get(id) || []).length,
-          generatedCount: (slideMap.get(id) || []).filter(q => existingIds.has(q.question_id)).length
+          generatedCount: (slideMap.get(id) || []).filter(q => consolidatedIds.has(q.question_id)).length
         }))
       };
 

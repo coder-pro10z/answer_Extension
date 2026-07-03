@@ -7,6 +7,7 @@
 > 1. `architecture_note`: Must be an object containing `description` (text) and `mermaid_graph` (ONLY the raw mermaid code, no backticks). If no graph is needed, leave `mermaid_graph` empty string `""`.
 > 2. `troubleshooting`: Must be an object containing `description` (text) and `table` (ONLY the raw markdown table).
 > 3. `differentiator`: If the topic is a "VS" topic (e.g., VAR VS DYNAMIC), populate this object with a `description` and a `comparison_table` (Markdown format). If not applicable, leave empty strings `""`.
+> 4. **JSON SYNTAX (CRITICAL)**: You must properly escape all double quotes (`\"`) inside text. Never use literal line breaks inside strings; use `\n` instead. If you fail to do this, the JSON parse will throw an error at position 852.
 > 
 > **EXPECTED JSON FORMAT:**
 > {

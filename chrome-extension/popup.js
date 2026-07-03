@@ -46,11 +46,22 @@
   const elStartAutoPilotBtn = $('#startAutoPilotBtn');
   const elExtractBtn = $('#extractBtn');
   const elDownloadBtn = $('#downloadBtn');
+  const elExportGptAnswersBtn = $('#exportGptAnswersBtn');
   const elBackupBtn = $('#backupBtn');
   const elMergeFileBtn = $('#mergeFileBtn');
   const elValidateBtn = $('#validateBtn');
+  const elSyncFileMainBtn = $('#syncFileMainBtn');
+  const elConsolidateBtn = $('#consolidateBtn');
+  const elCleanRawBtn = $('#cleanRawBtn');
   const elDownloadLogsBtn = $('#downloadLogsBtn');
   const elEmergencyStopBtn = $('#emergencyStopBtn');
+
+  // Pipeline stage indicator elements
+  const elPipelineStages = $('#pipelineStages');
+  const elPipelineQuestion = $('#pipelineQuestion');
+  const elRawCaptured = $('#rawCaptured');
+  const PIPELINE_STEPS = ['INJECTING','WAITING','EXTRACTING','PARSING','RAW_SAVED','VALIDATING','DONE'];
+
 
   // Search
   const elSearchInput = $('#searchInput');
@@ -86,6 +97,7 @@
   const elMissingSummary = $('#missingSummary');
   const elMissingList = $('#missingList');
   const elRefreshMissingBtn = $('#refreshMissingBtn');
+  const elSyncFileBtn = $('#syncFileBtn');
 
   // Logs
   const elLogList = $('#logList');
@@ -163,11 +175,12 @@
     elSlideProgressBar.style.width = slidePercent + '%';
 
     // Stats
-    elTotalAnswers.textContent = p.totalGenerated;
+    elTotalAnswers.textContent = p.totalGenerated;          // consolidated count
     elTotalPercentage.textContent = p.percentage;
     elTotalQuestions.textContent = p.totalQuestions;
-    elTotalDuplicates.textContent = p.duplicatesSkipped;
+    if (elTotalDuplicates) elTotalDuplicates.textContent = p.duplicatesSkipped;
     elTotalMissing.textContent = p.totalQuestions - p.totalGenerated;
+    if (elRawCaptured) elRawCaptured.textContent = p.rawCaptured || 0;
 
     // Overall progress
     elOverallProgressBar.style.width = p.percentage + '%';
@@ -265,26 +278,60 @@
     // Extract & Merge
     elExtractBtn.addEventListener('click', handleExtractAndMerge);
 
-    // Downloads
+    // Downloads — Raw JSON (Stage 1)
     elDownloadBtn.addEventListener('click', async () => {
       try {
-        const result = await sendMessage({ type: 'DOWNLOAD_MASTER' });
+        const result = await sendMessage({ type: 'DOWNLOAD_RAW' });
         if (result && result.success && result.data) {
-          const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
           const blob = new Blob([JSON.stringify(result.data, null, 2)], { type: 'application/json' });
           const url = URL.createObjectURL(blob);
-          
           chrome.downloads.download({
             url: url,
-            filename: `GPTResponsesSlides_${timestamp}.json`,
+            filename: result.filename || `GPTResponses_${Date.now()}.json`,
             saveAs: false
           });
-          showNotification('Download started', 'success');
+          showNotification(`⬇ Downloaded ${result.data.total} raw answers`, 'success');
         } else {
-          showNotification('Failed to get download data', 'error');
+          showNotification('No raw answers to download yet — run AutoPilot first', 'warning');
         }
       } catch (err) {
         showNotification('Download error: ' + err.message, 'error');
+      }
+    });
+
+    // Export GPTAnswers — consolidated_answers.json (Stage 2)
+    elExportGptAnswersBtn.addEventListener('click', async () => {
+      try {
+        const result = await sendMessage({ type: 'DOWNLOAD_CONSOLIDATED' });
+        if (!result || !result.success || !result.data || !result.data.answers || result.data.answers.length === 0) {
+          showNotification('No consolidated answers yet — click Consolidate first', 'warning');
+          return;
+        }
+        const exportData = {
+          "$schema": "../schemas/answer.schema.json",
+          "version": "1.0",
+          "last_updated": new Date().toISOString().split('T')[0],
+          "total_answers": result.data.answers.length,
+          "valid_count": result.data.valid_count,
+          "answers": result.data.answers
+        };
+        if (window.showSaveFilePicker) {
+          const handle = await window.showSaveFilePicker({
+            suggestedName: 'consolidated_answers.json',
+            types: [{ description: 'JSON Files', accept: { 'application/json': ['.json'] } }],
+          });
+          const writable = await handle.createWritable();
+          await writable.write(JSON.stringify(exportData, null, 2));
+          await writable.close();
+          showNotification(`✅ Exported ${result.data.answers.length} consolidated answers!`, 'success');
+        } else {
+          const blob = new Blob([JSON.stringify(exportData, null, 2)], { type: 'application/json' });
+          const url = URL.createObjectURL(blob);
+          chrome.downloads.download({ url, filename: 'consolidated_answers.json', saveAs: true });
+          showNotification('Download started for consolidated_answers.json', 'success');
+        }
+      } catch (err) {
+        if (err.name !== 'AbortError') showNotification('Export error: ' + err.message, 'error');
       }
     });
     // Helper for downloading files from popup
@@ -320,6 +367,15 @@
     // Merge file
     elMergeFileBtn.addEventListener('click', () => elMergeFileInput.click());
     elMergeFileInput.addEventListener('change', handleMergeFile);
+
+    // Consolidate (Stage 2)
+    if (elConsolidateBtn) elConsolidateBtn.addEventListener('click', handleConsolidate);
+
+    // Sync from File (Reseed)
+    if (elSyncFileMainBtn) elSyncFileMainBtn.addEventListener('click', handleReseedFromFile);
+    if (elSyncFileBtn) elSyncFileBtn.addEventListener('click', handleReseedFromFile);
+    if (elCleanRawBtn) elCleanRawBtn.addEventListener('click', handleCleanRaw);
+
 
     // Search
     elSearchInput.addEventListener('input', handleSearch);
@@ -390,7 +446,27 @@
       const stateResult = await sendMessage({ type: 'GET_STATE' });
       const currentSlide = stateResult?.state?.currentSlide;
       if (!currentSlide) return;
-      
+
+      // Safeguard: check if this question is already consolidated
+      const targetQId = currentSlideQuestionIds[qNum - 1];
+      if (targetQId) {
+        const check = await sendMessage({ type: 'IS_CONSOLIDATED', questionId: targetQId });
+        if (check && check.consolidated) {
+          // Auto-advance to next non-consolidated question
+          let nextNum = qNum + 1;
+          while (nextNum <= currentSlideQuestionIds.length) {
+            const nextQId = currentSlideQuestionIds[nextNum - 1];
+            const nextCheck = await sendMessage({ type: 'IS_CONSOLIDATED', questionId: nextQId });
+            if (!nextCheck || !nextCheck.consolidated) break;
+            nextNum++;
+          }
+          elJumpQuestionInput.value = nextNum;
+          updateJumpQuestionDisplay();
+          showNotification(`⚠️ Q${qNum} (${targetQId}) already consolidated — auto-advanced to Q${nextNum}`, 'warning');
+          return;
+        }
+      }
+
       await sendMessage({
         type: 'JUMP_TO_SLIDE',
         slideId: currentSlide,
@@ -399,6 +475,7 @@
       await refreshDashboard();
       showNotification(`Jumped to Question ${qNum}`, 'info');
     });
+
 
     // Delay slider
     elDelaySlider.addEventListener('input', (e) => {
@@ -552,6 +629,97 @@
   }
 
   // ============================================================================
+  // CONSOLIDATE (Stage 2)
+  // ============================================================================
+
+  async function handleConsolidate() {
+    if (elConsolidateBtn) {
+      elConsolidateBtn.disabled = true;
+      elConsolidateBtn.innerHTML = '<span class="btn-icon">⏳</span> Consolidating...';
+    }
+    try {
+      const result = await sendMessage({ type: 'CONSOLIDATE_ANSWERS' });
+      if (!result || !result.success) {
+        showNotification(`Consolidate failed: ${result?.error || 'Unknown error'}`, 'error');
+        return;
+      }
+      showNotification(
+        `✅ ${result.valid} valid  |  🔁 ${result.duplicatesRemoved} dupes removed  |  ❌ ${result.invalid} invalid`,
+        'success'
+      );
+      await refreshDashboard();
+    } catch (err) {
+      showNotification('Consolidate error: ' + err.message, 'error');
+    } finally {
+      if (elConsolidateBtn) {
+        elConsolidateBtn.disabled = false;
+        elConsolidateBtn.innerHTML = '<span class="btn-icon">🔗</span> Consolidate';
+      }
+    }
+  }
+
+  // ============================================================================
+  // RESEED FROM FILE (Sync File)
+  // ============================================================================
+
+  async function handleReseedFromFile() {
+    if (elSyncFileMainBtn) {
+      elSyncFileMainBtn.disabled = true;
+      elSyncFileMainBtn.innerHTML = '<span class="btn-icon">⏳</span> Syncing...';
+    }
+    if (elSyncFileBtn) {
+      elSyncFileBtn.disabled = true;
+      elSyncFileBtn.innerHTML = '⏳ Syncing...';
+    }
+    try {
+      const result = await sendMessage({ type: 'RESEED_FROM_FILE' });
+      if (!result || !result.success) {
+        showNotification(`Sync failed: ${result?.error || 'Unknown error'}`, 'error');
+        return;
+      }
+      showNotification(`✅ Synced ${result.count} consolidated answers from disk!`, 'success');
+      await refreshDashboard();
+      if ($('#tab-missing').classList.contains('active')) {
+        await loadMissingData();
+      }
+    } catch (err) {
+      showNotification('Sync error: ' + err.message, 'error');
+    } finally {
+      if (elSyncFileMainBtn) {
+        elSyncFileMainBtn.disabled = false;
+        elSyncFileMainBtn.innerHTML = '<span class="btn-icon">📥</span> Sync File';
+      }
+      if (elSyncFileBtn) {
+        elSyncFileBtn.disabled = false;
+        elSyncFileBtn.innerHTML = '📥 Sync File';
+      }
+    }
+  }
+
+  async function handleCleanRaw() {
+    if (elCleanRawBtn) {
+      elCleanRawBtn.disabled = true;
+      elCleanRawBtn.innerHTML = '<span class="btn-icon">⏳</span> Cleaning...';
+    }
+    try {
+      const result = await sendMessage({ type: 'CLEAN_RAW_ANSWERS' });
+      if (result && result.success) {
+        showNotification(`🧹 Cleaned Raw pool: removed ${result.before - result.after} duplicates! (${result.after} remaining)`, 'success');
+        await refreshDashboard();
+      } else {
+        showNotification('Failed to clean raw answers', 'error');
+      }
+    } catch (err) {
+      showNotification('Error cleaning raw: ' + err.message, 'error');
+    } finally {
+      if (elCleanRawBtn) {
+        elCleanRawBtn.disabled = false;
+        elCleanRawBtn.innerHTML = '<span class="btn-icon">🧹</span> Clean Raw';
+      }
+    }
+  }
+
+  // ============================================================================
   // AUTOPILOT
   // ============================================================================
 
@@ -624,29 +792,42 @@
   // ============================================================================
 
   async function handleMergeFile(e) {
-    const file = e.target.files[0];
-    if (!file) return;
+    const files = Array.from(e.target.files);
+    if (!files || files.length === 0) return;
 
-    try {
-      const text = await file.text();
-      const data = JSON.parse(text);
+    let totalAdded = 0;
+    let totalSkipped = 0;
+    let errors = 0;
 
-      const result = await sendMessage({ type: 'MERGE_FROM_FILE', data });
+    for (const file of files) {
+      try {
+        const text = await file.text();
+        const data = JSON.parse(text);
 
-      if (result.error) {
-        showNotification(`Merge error: ${result.error}`, 'error');
-      } else {
-        showNotification(
-          `Merged: +${result.added.length} new, ${result.skipped.length} duplicates skipped`,
-          'success'
-        );
-        await refreshDashboard();
+        const result = await sendMessage({ type: 'MERGE_FROM_FILE', data });
+
+        if (!result.error) {
+          totalAdded += (result.added ? result.added.length : 0);
+          totalSkipped += (result.skipped ? result.skipped.length : 0);
+
+          // Also append to rawAnswers (Stage 1 pool)
+          const answersToRaw = data.answers || [];
+          if (answersToRaw.length > 0) {
+            await sendMessage({ type: 'APPEND_RAW_ANSWERS', answers: answersToRaw });
+          }
+        } else {
+          errors++;
+        }
+      } catch (error) {
+        errors++;
       }
-
-    } catch (error) {
-      showNotification(`Invalid JSON file: ${error.message}`, 'error');
     }
 
+    showNotification(
+      `Merged ${files.length} file(s): +${totalAdded} new, ${totalSkipped} duplicates skipped!`,
+      errors > 0 ? 'warning' : 'success'
+    );
+    await refreshDashboard();
     e.target.value = '';
   }
 
@@ -946,6 +1127,28 @@
         elAutopilotMessage.textContent = message.status;
         break;
 
+      case 'PIPELINE_STAGE':
+        updatePipelineIndicator(message.stage, message.question);
+        if (message.rawCount !== undefined && elRawCaptured) {
+          elRawCaptured.textContent = message.rawCount;
+        }
+        break;
+
+      case 'QUESTION_PROCESSED':
+        // Auto-update jump-to input to next question index (1-based)
+        if (elJumpQuestionInput) {
+          elJumpQuestionInput.value = message.newIndex + 1;
+          updateJumpQuestionDisplay();
+        }
+        if (elRawCaptured && message.rawCount !== undefined) {
+          elRawCaptured.textContent = message.rawCount;
+        }
+        break;
+
+      case 'CONSOLIDATED':
+        refreshDashboard();
+        break;
+
       case 'AUTOPILOT_PROGRESS':
         refreshDashboard();
         break;
@@ -953,12 +1156,15 @@
       case 'AUTOPILOT_STOPPED':
         isAutoPilotRunning = false;
         updateAutoPilotUI();
+        // Reset pipeline indicator
+        if (elPipelineStages) elPipelineStages.style.display = 'none';
         refreshDashboard();
         break;
 
       case 'AUTOPILOT_COMPLETE':
         isAutoPilotRunning = false;
         updateAutoPilotUI();
+        if (elPipelineStages) elPipelineStages.style.display = 'none';
         showNotification('🎉 AutoPilot complete! All questions generated!', 'success');
         refreshDashboard();
         break;
@@ -966,9 +1172,37 @@
       case 'AUTOPILOT_ERROR':
         isAutoPilotRunning = false;
         updateAutoPilotUI();
+        if (elPipelineStages) elPipelineStages.style.display = 'none';
         showNotification(`AutoPilot error: ${message.error}`, 'error');
         refreshDashboard();
         break;
+    }
+  }
+
+  /**
+   * Update live pipeline stage indicator
+   */
+  function updatePipelineIndicator(stage, question) {
+    if (!elPipelineStages) return;
+    elPipelineStages.style.display = 'flex';
+
+    // Reset all steps
+    PIPELINE_STEPS.forEach(s => {
+      const el = $(`#pipe-${s}`);
+      if (el) el.className = 'pipe-step';
+    });
+
+    // Mark completed steps and current step
+    const idx = PIPELINE_STEPS.indexOf(stage);
+    PIPELINE_STEPS.forEach((s, i) => {
+      const el = $(`#pipe-${s}`);
+      if (!el) return;
+      if (i < idx) el.className = 'pipe-step pipe-done';
+      else if (i === idx) el.className = 'pipe-step pipe-active';
+    });
+
+    if (elPipelineQuestion && question) {
+      elPipelineQuestion.textContent = question;
     }
   }
 

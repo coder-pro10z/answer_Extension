@@ -85,13 +85,13 @@
       <div class="stats-grid">
         <div class="stat-card">
           <div class="stat-value" id="totalAnswers">0</div>
-          <div class="stat-label">Answers</div>
+          <div class="stat-label">Consolidated</div>
           <div class="stat-sub"><span id="totalPercentage">0</span>% of <span id="totalQuestions">0</span></div>
         </div>
         <div class="stat-card">
-          <div class="stat-value" id="totalDuplicates">0</div>
-          <div class="stat-label">Duplicates</div>
-          <div class="stat-sub">Skipped</div>
+          <div class="stat-value" id="rawCaptured">0</div>
+          <div class="stat-label">Raw Captured</div>
+          <div class="stat-sub">Stage 1 pool</div>
         </div>
         <div class="stat-card">
           <div class="stat-value" id="totalMissing">0</div>
@@ -118,6 +118,23 @@
           <button class="btn btn-sm btn-danger" id="emergencyStopBtn">⛔ Stop</button>
         </div>
         <div class="autopilot-message" id="autopilotMessage">Idle</div>
+        <!-- Live pipeline stage indicator -->
+        <div class="pipeline-stages" id="pipelineStages" style="display:none; margin: 8px 0; gap: 4px; flex-wrap: wrap;">
+          <span class="pipe-step" id="pipe-INJECTING">📋 Inject</span>
+          <span class="pipe-arrow">→</span>
+          <span class="pipe-step" id="pipe-WAITING">⏳ Wait</span>
+          <span class="pipe-arrow">→</span>
+          <span class="pipe-step" id="pipe-EXTRACTING">🔍 Extract</span>
+          <span class="pipe-arrow">→</span>
+          <span class="pipe-step" id="pipe-PARSING">🔄 Parse</span>
+          <span class="pipe-arrow">→</span>
+          <span class="pipe-step" id="pipe-RAW_SAVED">💾 Raw</span>
+          <span class="pipe-arrow">→</span>
+          <span class="pipe-step" id="pipe-VALIDATING">✅ Validate</span>
+          <span class="pipe-arrow">→</span>
+          <span class="pipe-step" id="pipe-DONE">🎯 Done</span>
+        </div>
+        <div id="pipelineQuestion" style="font-size:10px; color: var(--accent-primary); font-family: monospace; margin-top:4px;"></div>
         <div class="speed-control">
           <label>Delay: <span id="delayValue">5</span>s</label>
           <input type="range" id="delaySlider" min="1" max="15" value="5" class="slider" />
@@ -136,22 +153,37 @@
 
       <div class="actions-row">
         <button class="btn btn-secondary" id="extractBtn">
-          <span class="btn-icon">📋</span> Extract & Merge
+          <span class="btn-icon">📋</span> Extract &amp; Merge
         </button>
-        <button class="btn btn-secondary" id="downloadBtn">
-          <span class="btn-icon">💾</span> Download JSON
+        <button class="btn btn-secondary" id="downloadBtn" title="Download raw Stage 1 answers">
+          <span class="btn-icon">⬇</span> Raw JSON
         </button>
-        <button class="btn btn-secondary" id="backupBtn">
-          <span class="btn-icon">🔒</span> Backup
+        <button class="btn btn-accent" id="exportGptAnswersBtn" title="Export consolidated_answers.json">
+          <span class="btn-icon">📤</span> Export GPTAnswers
         </button>
       </div>
 
       <div class="actions-row">
+        <button class="btn btn-secondary" id="backupBtn">
+          <span class="btn-icon">🔒</span> Backup
+        </button>
         <button class="btn btn-ghost" id="mergeFileBtn">
           <span class="btn-icon">🔗</span> Merge File
         </button>
+        <button class="btn btn-success" id="consolidateBtn" title="Dedup + validate rawAnswers → consolidated_answers">
+          <span class="btn-icon">🔗</span> Consolidate
+        </button>
+      </div>
+
+      <div class="actions-row" style="margin-top: 4px;">
         <button class="btn btn-ghost" id="validateBtn">
           <span class="btn-icon">✅</span> Validate All
+        </button>
+        <button class="btn btn-secondary" id="syncFileMainBtn" title="Force-reload consolidated_answers.json from disk">
+          <span class="btn-icon">📥</span> Sync File
+        </button>
+        <button class="btn btn-ghost" id="cleanRawBtn" title="Deduplicate and clean Raw Stage 1 pool">
+          <span class="btn-icon">🧹</span> Clean Raw
         </button>
         <button class="btn btn-ghost" id="downloadLogsBtn">
           <span class="btn-icon">📄</span> Export Logs
@@ -193,7 +225,10 @@
       <div class="card">
         <div class="card-header">
           <h3>Missing Questions</h3>
-          <button class="btn btn-sm btn-primary" id="refreshMissingBtn">Refresh</button>
+          <div style="display: flex; gap: 6px;">
+            <button class="btn btn-sm btn-secondary" id="syncFileBtn" title="Reload consolidated_answers.json from disk">📥 Sync File</button>
+            <button class="btn btn-sm btn-primary" id="refreshMissingBtn">Refresh</button>
+          </div>
         </div>
         <div class="missing-summary" id="missingSummary"></div>
         <div class="missing-list" id="missingList"></div>
@@ -268,7 +303,7 @@
     </div>
 
     <!-- Hidden file input for merge -->
-    <input type="file" id="mergeFileInput" accept=".json" style="display: none;" />
+    <input type="file" id="mergeFileInput" accept=".json" multiple style="display: none;" />
 
   </div>
 

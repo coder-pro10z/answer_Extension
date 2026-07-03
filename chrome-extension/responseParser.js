@@ -45,71 +45,55 @@
    * @returns {{ json: string, start: number, end: number } | null}
    */
   function findAnswersJsonBlock(text) {
+    if (!text) return null;
+    const norm = text.replace(/[“”]/g, '"');
     const candidates = [];
     let depth = 0;
     let blockStart = -1;
     let inString = false;
     let escapeNext = false;
 
-    for (let i = 0; i < text.length; i++) {
-      const ch = text[i];
-
-      if (escapeNext) {
-        escapeNext = false;
-        continue;
-      }
-
-      if (ch === '\\' && inString) {
-        escapeNext = true;
-        continue;
-      }
-
-      if (ch === '"') {
-        inString = !inString;
-        continue;
-      }
-
+    for (let i = 0; i < norm.length; i++) {
+      const ch = norm[i];
+      if (escapeNext) { escapeNext = false; continue; }
+      if (ch === '\\' && inString) { escapeNext = true; continue; }
+      if (ch === '"') { inString = !inString; continue; }
       if (inString) continue;
 
-      if (ch === '{') {
-        if (depth === 0) {
-          blockStart = i;
-        }
+      if (ch === '{' || ch === '[') {
+        if (depth === 0) blockStart = i;
         depth++;
-      } else if (ch === '}') {
+      } else if (ch === '}' || ch === ']') {
         depth--;
         if (depth === 0 && blockStart !== -1) {
-          candidates.push({
-            json: text.substring(blockStart, i + 1),
-            start: blockStart,
-            end: i + 1
-          });
+          const cand = norm.substring(blockStart, i + 1);
+          if (cand.includes('"question_id"') || /["']answers?["']/i.test(cand)) {
+            candidates.push({
+              json: cand,
+              start: blockStart,
+              end: i + 1
+            });
+          }
           blockStart = -1;
         }
-        // Guard against going negative (malformed input)
         if (depth < 0) depth = 0;
       }
     }
 
-    // If braces are still open we have truncated JSON
     if (depth > 0 && blockStart !== -1) {
-      const partial = text.substring(blockStart);
-      // Only treat as candidate if it mentions "answers"
-      if (partial.includes('"answers"')) {
+      const partial = norm.substring(blockStart);
+      if (partial.includes('"question_id"') || /["']answers?["']/i.test(partial)) {
         return {
           json: partial,
           start: blockStart,
-          end: text.length,
+          end: norm.length,
           truncated: true
         };
       }
     }
 
-    // Pick the candidate that contains an "answers" key
-    for (const candidate of candidates) {
-      if (candidate.json.includes('"answers"')) {
-        return candidate;
-      }
+    if (candidates.length > 0) {
+      return candidates[candidates.length - 1];
     }
 
     return null;
@@ -161,26 +145,94 @@
       }
 
       // 3. Clean trailing commas and attempt to parse
-      const cleaned = stripTrailingCommas(block.json);
+      let cleaned = stripTrailingCommas(block.json);
+      cleaned = cleaned.replace(/\u00A0/g, ' ').replace(/[\u200B-\u200D\uFEFF]/g, '');
+
+      function isRealQuoteEnd(str, idx) {
+        let j = idx + 1;
+        while (j < str.length && (str[j] === ' ' || str[j] === '\t' || str[j] === '\n' || str[j] === '\r')) j++;
+        if (j >= str.length) return true;
+        const c = str[j];
+        if (c === '}' || c === ']') return true;
+        if (c === ':' || c === ',') {
+          let k = j + 1;
+          while (k < str.length && (str[k] === ' ' || str[k] === '\t' || str[k] === '\n' || str[k] === '\r')) k++;
+          if (k >= str.length) return true;
+          const c2 = str[k];
+          if (c2 === '"' || c2 === '{' || c2 === '[' || (c2 >= '0' && c2 <= '9') || c2 === '-' || c2 === 't' || c2 === 'f' || c2 === 'n') {
+            return true;
+          }
+          return false;
+        }
+        return false;
+      }
+
+      let sanitized = '';
+      let inString = false;
+      let escapeNext = false;
+      for (let i = 0; i < cleaned.length; i++) {
+        const ch = cleaned[i];
+        if (escapeNext) { sanitized += ch; escapeNext = false; continue; }
+        if (ch === '\\' && inString) { escapeNext = true; sanitized += ch; continue; }
+        if (ch === '"') {
+          if (inString) {
+            if (!isRealQuoteEnd(cleaned, i)) {
+              sanitized += '\\"';
+              continue;
+            }
+          }
+          inString = !inString;
+          sanitized += ch;
+          continue;
+        }
+        if (inString) {
+          if (ch === '\n') { sanitized += '\\n'; continue; }
+          if (ch === '\r') { sanitized += '\\r'; continue; }
+          if (ch === '\t') { sanitized += '\\t'; continue; }
+        }
+        sanitized += ch;
+      }
 
       /** @type {Object} */
       let parsed;
       try {
-        parsed = JSON.parse(cleaned);
+        parsed = JSON.parse(sanitized);
       } catch (parseErr) {
-        result.error = `JSON.parse failed: ${parseErr.message}`;
+        const match = parseErr.message.match(/position\s+(\d+)/i);
+        let snippet = '';
+        if (match && match[1]) {
+          const pos = parseInt(match[1], 10);
+          const start = Math.max(0, pos - 40);
+          const end = Math.min(sanitized.length, pos + 40);
+          snippet = ` [Around text: "${sanitized.substring(start, pos)} ---> ERROR <--- ${sanitized.substring(pos, end)}"]`;
+        }
+        result.error = `JSON.parse failed: ${parseErr.message}${snippet}`;
         return result;
       }
 
-      // 4. Validate that `answers` is an array
-      if (!parsed || !Array.isArray(parsed.answers)) {
-        result.error =
-          'Parsed JSON does not contain a valid "answers" array.';
+      // 4. Validate and normalize answers array
+      let answersArray = null;
+      if (Array.isArray(parsed)) {
+        answersArray = parsed;
+      } else if (parsed && typeof parsed === 'object') {
+        answersArray = parsed.answers || parsed.Answers || parsed.answer || parsed.data || parsed.questions || parsed.results || parsed.items || null;
+        if (!answersArray) {
+          for (const key of Object.keys(parsed)) {
+            if (Array.isArray(parsed[key]) && parsed[key].length > 0 && typeof parsed[key][0] === 'object' && parsed[key][0].question_id) {
+              answersArray = parsed[key];
+              break;
+            }
+          }
+        }
+      }
+
+      if (!answersArray || !Array.isArray(answersArray)) {
+        result.error = 'Parsed JSON does not contain a valid array of answers (with question_id).';
         return result;
       }
 
       result.success = true;
-      result.data = parsed;
+      result.data = { answers: answersArray };
     } catch (err) {
       result.error = `Unexpected error during parsing: ${err.message}`;
     }

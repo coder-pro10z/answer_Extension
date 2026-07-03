@@ -385,7 +385,7 @@
         const codeText = lastCodeBlock.textContent || '';
 
         // Check if this code block contains our answers JSON
-        if (codeText.includes('"answers"') && codeText.includes('"question_id"')) {
+        if (codeText.includes('"question_id"') || /["']answers?["']/i.test(codeText)) {
           jsonText = codeText;
         }
       }
